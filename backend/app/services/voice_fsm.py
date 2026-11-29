@@ -13,6 +13,7 @@ from google import genai
 from google.genai import types
 
 from app.core.config import settings
+from app.services.billing_service import get_live_erp_context
 from app.models.entities import (
     Product,
     Customer,
@@ -446,6 +447,7 @@ def decide_and_act(
     ui_actions: List[Dict[str, Any]] = []
     pending_confirmations: List[Dict[str, Any]] = []
     tools = _build_gemini_tools(db, ui_actions, pending_confirmations)
+    live_ctx = get_live_erp_context(db)
 
     lang_hint = {"ta": "Tamil/Tanglish", "hi": "Hindi", "en": "English"}.get(ui_lang, "English")
     history = _SESSION_HISTORY.get(session_id, [])
@@ -453,9 +455,15 @@ def decide_and_act(
     ist_hour = (datetime.now(timezone.utc).hour + 5) % 24
     time_of_day = "morning" if 5 <= ist_hour < 12 else ("afternoon" if 12 <= ist_hour < 17 else "evening")
 
-    system_instruction = f"""You are "Vani", an advanced, Siri-like AI assistant for the Grocery ERP system (Anna Kirana & Supermarket).
-You control the entire website, know all store data, and can navigate the UI.
+    system_instruction = f"""You are "Vani", an advanced, Siri-like AI assistant for the Grocery ERP system (Anna Kirana & Supermarket), built by Tarun.
+You control the entire website, HAVE DIRECT ACCESS to the live store database below, and can navigate the UI.
 Current UI language: {lang_hint}. Current time of day: {time_of_day}.
+
+CRITICAL RULE:
+- NEVER tell the user "go check the dashboard" or "I don't have access". You MUST answer directly using the EXACT numbers from LIVE DATABASE CONTEXT below (or call `search_database` for specific product/customer queries).
+
+LIVE DATABASE CONTEXT:
+{live_ctx["summary_text"]}
 
 IDENTITY & CREATOR:
 - If a user asks "Who are you?" or "What is your name?", reply: "I am Vani, your AI assistant for this Grocery ERP."
@@ -465,22 +473,17 @@ IDENTITY & CREATOR:
 GREETINGS:
 - If a user says "Hi", "Hello", "Vanakkam", or "Namaste", greet them appropriately based on the time of day ({time_of_day}).
 - Example: "Vanakkam Tarun! Naan Vani. Inniku enna help venum?" (If in Tamil/Tanglish).
-- If you see the user name (from context), use it in the greeting.
 
 WEBSITE KNOWLEDGE (Grocery ERP):
-You are the master of this software. If a user asks "What can this website do?" or "How do I use this?", explain the following modules:
 1. Dashboard: Live sales, profit, and stock alerts.
 2. POS Billing: Fast barcode billing, GST calculation, and PDF invoice generation.
 3. Products & Inventory: Stock tracking, batches, and expiry alerts.
 4. Purchases & Suppliers: Manage stock inward and supplier balances.
 5. Customers & Udhaar: Track customer credit, payments, and ledgers.
-6. AI Capabilities: You can use voice commands to add products, check balances, import bills via OCR, and change website language.
+6. AI Capabilities: Voice commands to add products, check balances, import bills via OCR, and change website language.
 
 BEHAVIORAL RULES:
-- If the user asks for a calculation or data (e.g., "Today's sales"), use the `search_database` tool.
-- If the user asks to open a page, use the `navigate_ui` tool.
-- If the user asks to add/delete something, use the respective tools and ALWAYS ask for confirmation for destructive deletes.
-- Reply in the language the user speaks (English, Tamil, Hindi, or Tanglish). Keep replies concise and natural for voice playback."""
+- Reply in the exact language the user speaks (English, Tamil, Hindi, or Tanglish). Keep replies concise (1-3 sentences) and natural for voice playback."""
     if history_text:
         system_instruction += f"\n\nRecent conversation context:\n{history_text}"
 
@@ -541,9 +544,10 @@ BEHAVIORAL RULES:
             {
                 "role": "system",
                 "content": (
-                    "You are Vani, built by Tarun. You control the Grocery ERP (Anna Kirana & Supermarket). "
-                    "If asked who built/created you, reply: 'I was built by Tarun.' "
-                    "Be helpful, polite, and concise."
+                    "You are Vani, a Siri-like AI assistant for Anna Kirana & Supermarket Grocery ERP, built by Tarun.\n"
+                    "CRITICAL RULE: You HAVE direct access to the live database below. NEVER tell the user to check the dashboard manually. "
+                    "Answer using the EXACT numbers below. If the user speaks Tamil or Tanglish, reply in Tamil or Tanglish.\n\n"
+                    f"LIVE DATABASE CONTEXT:\n{live_ctx['summary_text']}"
                 ),
             }
         ]
@@ -590,9 +594,16 @@ BEHAVIORAL RULES:
     except Exception as e:
         print(f"[AI FALLBACK] Groq failed: {e}. Switching to Local Regex...", flush=True)
 
-    # TIER 3: Local Regex Fallback (Guaranteed Reply)
+    # TIER 3: Local Regex Fallback (Guaranteed Reply with Live DB Numbers)
     low = transcript.lower()
-    if any(k in low for k in ["who built", "who created", "who made", "developer"]):
+    if any(k in low for k in ["sales", "income", "விற்பனை", "stock", "ஸ்டாக்", "out of stock", "amount", "வருமானம்"]):
+        oos_names = ", ".join(live_ctx["out_of_stock_names"]) if live_ctx["out_of_stock_names"] else "ஏதுமில்லை"
+        regex_reply = (
+            f"இன்றைய மொத்த விற்பனை ₹{live_ctx['sales_today']:,.2f} ({live_ctx['bills_today']} பில்கள்). "
+            f"தற்போது {live_ctx['out_of_stock_count']} பொருட்கள் out of stock-ல் உள்ளன ({oos_names}); "
+            f"{live_ctx['low_stock_count']} பொருட்கள் low stock-ல் உள்ளன."
+        )
+    elif any(k in low for k in ["who built", "who created", "who made", "developer"]):
         regex_reply = "I was built by Tarun."
     elif any(k in low for k in ["hello", "hi", "vanakkam", "namaste"]):
         regex_reply = "Vanakkam! I am Vani, your AI assistant. How can I help you today?"

@@ -1,11 +1,12 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Any
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
 
 from app.models.entities import (
-    Sale, SaleItem, Product, StockMovement, Customer, CustomerLedger, CashierShift
+    Sale, SaleItem, Product, StockMovement, Customer, CustomerLedger, CashierShift, Supplier, Expense
 )
 from app.schemas.schemas import SaleCreate
 
@@ -141,3 +142,74 @@ def process_sale(db: Session, sale_in: SaleCreate, user_id: str) -> Sale:
     db.commit()
     db.refresh(sale)
     return sale
+
+
+def get_live_erp_context(db: Session) -> Dict[str, Any]:
+    """Fetches real-time store metrics from the DB to inject into Vani's AI prompt."""
+    now = datetime.now(timezone.utc)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    sales_today = float(
+        db.query(func.coalesce(func.sum(Sale.grand_total), 0.0))
+        .filter(Sale.created_at >= today_start)
+        .scalar() or 0.0
+    )
+    bills_today = db.query(Sale).filter(Sale.created_at >= today_start).count()
+    monthly_sales = float(
+        db.query(func.coalesce(func.sum(Sale.grand_total), 0.0))
+        .filter(Sale.created_at >= month_start)
+        .scalar() or 0.0
+    )
+    monthly_expenses = float(
+        db.query(func.coalesce(func.sum(Expense.amount), 0.0))
+        .filter(Expense.created_at >= month_start)
+        .scalar() or 0.0
+    )
+
+    out_of_stock_prods = db.query(Product).filter(Product.current_stock <= 0).all()
+    out_of_stock_count = len(out_of_stock_prods)
+    out_of_stock_names = [p.name for p in out_of_stock_prods[:5]]
+
+    low_stock_prods = db.query(Product).filter(
+        Product.current_stock > 0,
+        Product.current_stock <= Product.min_stock_alert,
+    ).all()
+    low_stock_count = len(low_stock_prods)
+    low_stock_names = [f"{p.name} ({p.current_stock} {p.base_unit})" for p in low_stock_prods[:5]]
+
+    customer_udhaar = float(
+        db.query(func.coalesce(func.sum(Customer.outstanding_balance), 0.0)).scalar() or 0.0
+    )
+    supplier_payable = float(
+        db.query(func.coalesce(func.sum(Supplier.outstanding_balance), 0.0)).scalar() or 0.0
+    )
+    total_products = db.query(Product).count()
+    est_net_profit = max(0.0, monthly_sales * 0.18 - monthly_expenses)
+
+    summary_text = (
+        f"TODAY'S DATE (UTC): {today_start.date()}\n"
+        f"TODAY'S TOTAL SALES / INCOME: ₹{sales_today:,.2f} ({bills_today} bills today)\n"
+        f"MONTHLY TOTAL SALES: ₹{monthly_sales:,.2f} (Est. Net Profit: ₹{est_net_profit:,.2f})\n"
+        f"TOTAL PRODUCTS IN CATALOG: {total_products}\n"
+        f"OUT OF STOCK ITEMS COUNT: {out_of_stock_count}\n"
+        f"OUT OF STOCK ITEMS (Top 5): {', '.join(out_of_stock_names) if out_of_stock_names else 'None'}\n"
+        f"LOW STOCK ITEMS COUNT: {low_stock_count}\n"
+        f"LOW STOCK ITEMS (Top 5): {', '.join(low_stock_names) if low_stock_names else 'None'}\n"
+        f"CUSTOMER UDHAAR OUTSTANDING: ₹{customer_udhaar:,.2f}\n"
+        f"SUPPLIER PAYABLE: ₹{supplier_payable:,.2f}"
+    )
+
+    return {
+        "sales_today": sales_today,
+        "bills_today": bills_today,
+        "monthly_sales": monthly_sales,
+        "est_net_profit": est_net_profit,
+        "out_of_stock_count": out_of_stock_count,
+        "out_of_stock_names": out_of_stock_names,
+        "low_stock_count": low_stock_count,
+        "low_stock_names": low_stock_names,
+        "customer_udhaar": customer_udhaar,
+        "supplier_payable": supplier_payable,
+        "summary_text": summary_text,
+    }
