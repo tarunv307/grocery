@@ -1,8 +1,7 @@
 services:
   - type: web
-    name: grocery-erp-backend
+    name: grocery-erp
     runtime: docker
-    rootDir: backend
     dockerfilePath: ./Dockerfile
     plan: free
     healthCheckPath: /api/health
@@ -19,5 +18,7 @@ services:
         sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
-      - key: FRONTEND_URL
-        sync: false
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: "false"
