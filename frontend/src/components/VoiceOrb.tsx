@@ -34,7 +34,9 @@ export const VoiceOrb: React.FC = () => {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -107,26 +109,53 @@ export const VoiceOrb: React.FC = () => {
     };
   }, [orbState]);
 
+  const getAudioContext = () => {
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+      audioCtxRef.current = new Ctx();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  };
+
   const stopPlayback = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-      audioRef.current = null;
+    if (sourceNodeRef.current) {
+      try {
+        sourceNodeRef.current.onended = null;
+        sourceNodeRef.current.stop();
+        sourceNodeRef.current.disconnect();
+      } catch {}
+      sourceNodeRef.current = null;
     }
   };
 
-  const playBase64Audio = (b64: string, nextState: OrbState = 'idle') => {
+  const playBase64Audio = async (b64: string, nextState: OrbState = 'idle') => {
     if (!b64) {
       setOrbState(nextState);
       return;
     }
     stopPlayback();
     setOrbState('speaking');
-    const audio = new Audio(`data:audio/wav;base64,${b64}`);
-    audioRef.current = audio;
-    audio.onended = () => setOrbState(nextState);
-    audio.onerror = () => setOrbState(nextState);
-    audio.play().catch(() => setOrbState(nextState));
+    try {
+      const ctx = getAudioContext();
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(ctx.destination);
+      sourceNodeRef.current = source;
+      source.onended = () => {
+        sourceNodeRef.current = null;
+        setOrbState(nextState);
+      };
+      source.start(0);
+    } catch {
+      setOrbState(nextState);
+    }
   };
 
   const executeUIActions = (actions?: VoiceUIAction[]) => {
@@ -164,8 +193,16 @@ export const VoiceOrb: React.FC = () => {
     }
   };
 
+  const clearVad = () => {
+    if (vadTimerRef.current !== null) {
+      window.clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+  };
+
   const startRecording = async () => {
     stopPlayback();
+    clearVad();
     setErrorMsg('');
     setDrawerOpen(true);
 
@@ -176,19 +213,58 @@ export const VoiceOrb: React.FC = () => {
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mr = new MediaRecorder(stream);
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+      const mr = new MediaRecorder(stream, { mimeType });
       chunksRef.current = [];
       mr.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       mr.onstop = async () => {
+        clearVad();
         stream.getTracks().forEach((tr) => tr.stop());
-        const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
+        const blob = new Blob(chunksRef.current, { type: mimeType });
         await processAudio(blob);
       };
       mediaRecorderRef.current = mr;
-      mr.start();
+      mr.start(250);
       setOrbState('listening');
+
+      // Lightweight VAD: auto-stop after 1.2s of silence once speech is detected
+      try {
+        const ctx = getAudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.fftSize);
+        let speechDetected = false;
+        let silenceMs = 0;
+
+        vadTimerRef.current = window.setInterval(() => {
+          if (mediaRecorderRef.current?.state !== 'recording') {
+            clearVad();
+            return;
+          }
+          analyser.getByteTimeDomainData(buf);
+          let sumSq = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / buf.length);
+          if (rms > 0.025) {
+            speechDetected = true;
+            silenceMs = 0;
+          } else if (speechDetected) {
+            silenceMs += 100;
+            if (silenceMs >= 1200) {
+              stopRecording();
+            }
+          }
+        }, 100);
+      } catch {}
     } catch (err: any) {
       setErrorMsg(err?.message || 'Microphone access denied');
       setOrbState('error');
@@ -196,6 +272,7 @@ export const VoiceOrb: React.FC = () => {
   };
 
   const stopRecording = () => {
+    clearVad();
     if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
       mediaRecorderRef.current.stop();
       setOrbState('processing');

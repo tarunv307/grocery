@@ -1,3 +1,4 @@
+import asyncio
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -22,7 +23,7 @@ from app.schemas.schemas import (
     ExpenseCreate, ExpenseOut, ShiftOpenRequest, ShiftCloseRequest,
     DashboardSummaryOut, VoiceConfirmRequest
 )
-from app.services.billing_service import process_sale
+from app.services.billing_service import process_sale, get_live_erp_context_async
 from app.services.ocr_service import extract_from_image, extract_from_pdf
 from app.services.pdf_export import generate_invoice_pdf, generate_reports_pdf
 from app.services.voice_fsm import hear, reply, decide_and_act, execute_confirmed_action
@@ -548,11 +549,17 @@ async def voice_turn(
         raise HTTPException(status_code=400, detail="Empty audio recording")
 
     t_start = time.perf_counter()
-    transcript, asr_ms, asr_lang = hear(audio_bytes, language_code="unknown")
-    decision = decide_and_act(transcript, db, asr_lang=asr_lang, session_id=session_id, ui_lang=ui_lang)
+    # Run Sarvam ASR and live DB context fetch concurrently!
+    (transcript, asr_ms, asr_lang), live_ctx = await asyncio.gather(
+        asyncio.to_thread(hear, audio_bytes, "unknown"),
+        get_live_erp_context_async(),
+    )
+    decision = await asyncio.to_thread(
+        decide_and_act, transcript, db, asr_lang, session_id, ui_lang, live_ctx
+    )
 
     reply_lang = decision.get("detected_language", "ta-IN")
-    reply_b64, tts_ms = reply(decision["reply_text"], language_code=reply_lang)
+    reply_b64, tts_ms = await asyncio.to_thread(reply, decision["reply_text"], reply_lang)
     total_ms = (time.perf_counter() - t_start) * 1000.0
 
     return {
@@ -565,6 +572,7 @@ async def voice_turn(
         "detected_language": reply_lang,
         "reply_text": decision["reply_text"],
         "reply_audio_b64": reply_b64,
+        "reply_audio_mime": "audio/mpeg",
         "metrics": {"asr_ms": round(asr_ms, 2), "tts_ms": round(tts_ms, 2), "total_ms": round(total_ms, 2)}
     }
 

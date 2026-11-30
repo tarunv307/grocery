@@ -1,10 +1,12 @@
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Any
-from sqlalchemy import func
+from sqlalchemy import func, case
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
 
+from app.core.database import SessionLocal
 from app.models.entities import (
     Sale, SaleItem, Product, StockMovement, Customer, CustomerLedger, CashierShift, Supplier, Expense
 )
@@ -145,38 +147,40 @@ def process_sale(db: Session, sale_in: SaleCreate, user_id: str) -> Sale:
 
 
 def get_live_erp_context(db: Session) -> Dict[str, Any]:
-    """Fetches real-time store metrics from the DB to inject into Vani's AI prompt."""
+    """Fetches real-time store metrics from the DB with minimal SQL round-trips."""
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
-    sales_today = float(
-        db.query(func.coalesce(func.sum(Sale.grand_total), 0.0))
-        .filter(Sale.created_at >= today_start)
-        .scalar() or 0.0
-    )
-    bills_today = db.query(Sale).filter(Sale.created_at >= today_start).count()
-    monthly_sales = float(
-        db.query(func.coalesce(func.sum(Sale.grand_total), 0.0))
-        .filter(Sale.created_at >= month_start)
-        .scalar() or 0.0
-    )
+    sale_row = db.query(
+        func.coalesce(func.sum(case((Sale.created_at >= today_start, Sale.grand_total), else_=0.0)), 0.0),
+        func.coalesce(func.sum(case((Sale.created_at >= today_start, 1), else_=0)), 0),
+        func.coalesce(func.sum(Sale.grand_total), 0.0),
+    ).filter(Sale.created_at >= month_start).first()
+
+    sales_today = float(sale_row[0] or 0.0)
+    bills_today = int(sale_row[1] or 0)
+    monthly_sales = float(sale_row[2] or 0.0)
+
     monthly_expenses = float(
         db.query(func.coalesce(func.sum(Expense.amount), 0.0))
         .filter(Expense.created_at >= month_start)
         .scalar() or 0.0
     )
 
-    out_of_stock_prods = db.query(Product).filter(Product.current_stock <= 0).all()
-    out_of_stock_count = len(out_of_stock_prods)
-    out_of_stock_names = [p.name for p in out_of_stock_prods[:5]]
+    out_of_stock_prods = db.query(Product.name).filter(Product.current_stock <= 0).limit(5).all()
+    out_of_stock_count = db.query(func.count(Product.id)).filter(Product.current_stock <= 0).scalar() or 0
+    out_of_stock_names = [r[0] for r in out_of_stock_prods]
 
-    low_stock_prods = db.query(Product).filter(
+    low_stock_prods = db.query(Product.name, Product.current_stock, Product.base_unit).filter(
         Product.current_stock > 0,
         Product.current_stock <= Product.min_stock_alert,
-    ).all()
-    low_stock_count = len(low_stock_prods)
-    low_stock_names = [f"{p.name} ({p.current_stock} {p.base_unit})" for p in low_stock_prods[:5]]
+    ).limit(5).all()
+    low_stock_count = db.query(func.count(Product.id)).filter(
+        Product.current_stock > 0,
+        Product.current_stock <= Product.min_stock_alert,
+    ).scalar() or 0
+    low_stock_names = [f"{r[0]} ({r[1]} {r[2]})" for r in low_stock_prods]
 
     customer_udhaar = float(
         db.query(func.coalesce(func.sum(Customer.outstanding_balance), 0.0)).scalar() or 0.0
@@ -184,7 +188,7 @@ def get_live_erp_context(db: Session) -> Dict[str, Any]:
     supplier_payable = float(
         db.query(func.coalesce(func.sum(Supplier.outstanding_balance), 0.0)).scalar() or 0.0
     )
-    total_products = db.query(Product).count()
+    total_products = db.query(func.count(Product.id)).scalar() or 0
     est_net_profit = max(0.0, monthly_sales * 0.18 - monthly_expenses)
 
     summary_text = (
@@ -213,3 +217,16 @@ def get_live_erp_context(db: Session) -> Dict[str, Any]:
         "supplier_payable": supplier_payable,
         "summary_text": summary_text,
     }
+
+
+def _fetch_live_context_sync() -> Dict[str, Any]:
+    db = SessionLocal()
+    try:
+        return get_live_erp_context(db)
+    finally:
+        db.close()
+
+
+async def get_live_erp_context_async() -> Dict[str, Any]:
+    """Runs live DB context fetch in a worker thread without blocking FastAPI's event loop."""
+    return await asyncio.to_thread(_fetch_live_context_sync)

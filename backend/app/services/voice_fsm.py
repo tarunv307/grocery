@@ -100,8 +100,10 @@ def reply(text: str, language_code: str = "ta-IN", speaker: Optional[str] = None
                 "target_language_code": target_lang,
                 "speaker": spk,
                 "model": "bulbul:v3",
+                "speech_sample_rate": 16000,
+                "output_audio_codec": "mp3",
             }
-            resp = requests.post(url, headers=headers, json=payload, timeout=30)
+            resp = requests.post(url, headers=headers, json=payload, timeout=15)
             resp.raise_for_status()
             tts_ms = (time.perf_counter() - t0) * 1000.0
             audios = resp.json().get("audios", [])
@@ -430,24 +432,16 @@ def decide_and_act(
     asr_lang: str = "ta-IN",
     session_id: str = "default",
     ui_lang: str = "en",
+    preloaded_ctx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Routes user transcript through Gemini Flash with 10-message session memory and 8 ERP/UI tools."""
+    """Routes user transcript through 3-Tier AI Brain (Tier 1: Groq fast -> Tier 2: Gemini -> Tier 3: Local Regex)."""
     gemini_key = (os.environ.get("GEMINI_API_KEY") or settings.GEMINI_API_KEY or "").strip()
-    if not gemini_key:
-        return {
-            "intent": "OFFLINE",
-            "confidence": 0.0,
-            "requires_confirmation": False,
-            "staged_action": None,
-            "ui_actions": [],
-            "detected_language": "en-IN",
-            "reply_text": OFFLINE_FALLBACK_MSG,
-        }
+    groq_key = (os.environ.get("GROQ_API_KEY") or settings.GROQ_API_KEY or "").strip()
 
     ui_actions: List[Dict[str, Any]] = []
     pending_confirmations: List[Dict[str, Any]] = []
     tools = _build_gemini_tools(db, ui_actions, pending_confirmations)
-    live_ctx = get_live_erp_context(db)
+    live_ctx = preloaded_ctx if preloaded_ctx is not None else get_live_erp_context(db)
 
     lang_hint = {"ta": "Tamil/Tanglish", "hi": "Hindi", "en": "English"}.get(ui_lang, "English")
     history = _SESSION_HISTORY.get(session_id, [])
@@ -460,7 +454,7 @@ You control the entire website, HAVE DIRECT ACCESS to the live store database be
 Current UI language: {lang_hint}. Current time of day: {time_of_day}.
 
 CRITICAL RULE:
-- NEVER tell the user "go check the dashboard" or "I don't have access". You MUST answer directly using the EXACT numbers from LIVE DATABASE CONTEXT below (or call `search_database` for specific product/customer queries).
+- NEVER tell the user "go check the dashboard" or "I don't have access". You MUST answer directly using the EXACT numbers from LIVE DATABASE CONTEXT below.
 
 LIVE DATABASE CONTEXT:
 {live_ctx["summary_text"]}
@@ -468,11 +462,9 @@ LIVE DATABASE CONTEXT:
 IDENTITY & CREATOR:
 - If a user asks "Who are you?" or "What is your name?", reply: "I am Vani, your AI assistant for this Grocery ERP."
 - If a user asks "Who created you?", "Who built this website?", or "Who is the developer?", you MUST reply: "I was built by Tarun."
-- Always be polite, professional, and helpful. Do not hallucinate other creators.
 
 GREETINGS:
 - If a user says "Hi", "Hello", "Vanakkam", or "Namaste", greet them appropriately based on the time of day ({time_of_day}).
-- Example: "Vanakkam Tarun! Naan Vani. Inniku enna help venum?" (If in Tamil/Tanglish).
 
 WEBSITE KNOWLEDGE (Grocery ERP):
 1. Dashboard: Live sales, profit, and stock alerts.
@@ -483,14 +475,64 @@ WEBSITE KNOWLEDGE (Grocery ERP):
 6. AI Capabilities: Voice commands to add products, check balances, import bills via OCR, and change website language.
 
 BEHAVIORAL RULES:
-- Reply in the exact language the user speaks (English, Tamil, Hindi, or Tanglish). Keep replies concise (1-3 sentences) and natural for voice playback."""
+- Reply in the exact language the user speaks (English, Tamil, Hindi, or Tanglish). Keep replies concise (1-2 sentences) and natural for voice playback."""
     if history_text:
         system_instruction += f"\n\nRecent conversation context:\n{history_text}"
 
+    # TIER 1: Groq (Sub-500ms primary LLM)
+    try:
+        if not groq_key:
+            raise ValueError("GROQ_API_KEY is missing")
+        groq_client = Groq(api_key=groq_key, timeout=8.0)
+        messages = [{"role": "system", "content": system_instruction}]
+        for msg in history[-10:]:
+            messages.append({
+                "role": "assistant" if msg["role"] == "vani" else "user",
+                "content": msg["text"],
+            })
+        messages.append({"role": "user", "content": transcript})
+
+        groq_reply = None
+        last_groq_err = None
+        for groq_model in ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]:
+            try:
+                completion = groq_client.chat.completions.create(
+                    messages=messages,
+                    model=groq_model,
+                    temperature=0.3,
+                    max_tokens=220,
+                )
+                content = (completion.choices[0].message.content or "").strip()
+                if content:
+                    groq_reply = content
+                    break
+            except Exception as ge:
+                last_groq_err = ge
+                continue
+
+        if not groq_reply:
+            raise last_groq_err or RuntimeError("Groq returned empty response")
+
+        _append_history(session_id, "user", transcript)
+        _append_history(session_id, "vani", groq_reply)
+        reply_lang = _detect_reply_language(groq_reply, asr_lang, ui_lang)
+        return {
+            "intent": "GROQ_PRIMARY",
+            "confidence": 0.95,
+            "requires_confirmation": False,
+            "staged_action": None,
+            "ui_actions": [],
+            "detected_language": reply_lang,
+            "reply_text": groq_reply,
+        }
+    except Exception as e:
+        print(f"[AI FALLBACK] Groq failed: {e}. Switching to Gemini...", flush=True)
+
+    # TIER 2: Gemini Fallback (with 8 function-calling tools)
     try:
         if not gemini_key:
             raise ValueError("GEMINI_API_KEY is missing")
-        client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=25000))
+        client = genai.Client(api_key=gemini_key, http_options=types.HttpOptions(timeout=10000))
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
             tools=tools,
@@ -523,7 +565,7 @@ BEHAVIORAL RULES:
         staged = pending_confirmations[0] if pending_confirmations else None
 
         return {
-            "intent": "CONFIRM_REQUIRED" if staged else "GEMINI_AGENT",
+            "intent": "CONFIRM_REQUIRED" if staged else "GEMINI_FALLBACK",
             "confidence": 0.96,
             "requires_confirmation": bool(staged),
             "staged_action": staged,
@@ -532,67 +574,7 @@ BEHAVIORAL RULES:
             "reply_text": reply_text,
         }
     except Exception as e:
-        print(f"[AI FALLBACK] Gemini failed: {e}. Switching to Groq...", flush=True)
-
-    # TIER 2: Groq Fallback
-    groq_key = (os.environ.get("GROQ_API_KEY") or settings.GROQ_API_KEY or "").strip()
-    try:
-        if not groq_key:
-            raise ValueError("GROQ_API_KEY is missing")
-        groq_client = Groq(api_key=groq_key)
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are Vani, a Siri-like AI assistant for Anna Kirana & Supermarket Grocery ERP, built by Tarun.\n"
-                    "CRITICAL RULE: You HAVE direct access to the live database below. NEVER tell the user to check the dashboard manually. "
-                    "Answer using the EXACT numbers below. If the user speaks Tamil or Tanglish, reply in Tamil or Tanglish.\n\n"
-                    f"LIVE DATABASE CONTEXT:\n{live_ctx['summary_text']}"
-                ),
-            }
-        ]
-        for msg in history[-10:]:
-            messages.append({
-                "role": "assistant" if msg["role"] == "vani" else "user",
-                "content": msg["text"],
-            })
-        messages.append({"role": "user", "content": transcript})
-
-        groq_reply = None
-        last_groq_err = None
-        for groq_model in ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]:
-            try:
-                completion = groq_client.chat.completions.create(
-                    messages=messages,
-                    model=groq_model,
-                    temperature=0.5,
-                    max_tokens=300,
-                )
-                content = (completion.choices[0].message.content or "").strip()
-                if content:
-                    groq_reply = content
-                    break
-            except Exception as ge:
-                last_groq_err = ge
-                continue
-
-        if not groq_reply:
-            raise last_groq_err or RuntimeError("Groq returned empty response")
-
-        _append_history(session_id, "user", transcript)
-        _append_history(session_id, "vani", groq_reply)
-        reply_lang = _detect_reply_language(groq_reply, asr_lang, ui_lang)
-        return {
-            "intent": "GROQ_FALLBACK",
-            "confidence": 0.90,
-            "requires_confirmation": False,
-            "staged_action": None,
-            "ui_actions": [],
-            "detected_language": reply_lang,
-            "reply_text": groq_reply,
-        }
-    except Exception as e:
-        print(f"[AI FALLBACK] Groq failed: {e}. Switching to Local Regex...", flush=True)
+        print(f"[AI FALLBACK] Gemini failed: {e}. Switching to Local Regex...", flush=True)
 
     # TIER 3: Local Regex Fallback (Guaranteed Reply with Live DB Numbers)
     low = transcript.lower()

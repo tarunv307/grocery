@@ -83,7 +83,7 @@ class Product(Base):
     hsn_code = Column(String(20), nullable=True)
     gst_rate = Column(Float, default=0.0) # 0, 5, 12, 18, 28
     
-    current_stock = Column(Float, default=0.0)
+    current_stock = Column(Float, default=0.0, index=True)
     min_stock_alert = Column(Float, default=5.0)
     reorder_quantity = Column(Float, default=10.0)
     is_active = Column(Boolean, default=True)
